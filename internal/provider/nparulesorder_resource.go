@@ -3,11 +3,13 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/netskopeoss/terraform-provider-netskope/internal/sdk"
 	"github.com/netskopeoss/terraform-provider-netskope/internal/sdk/models/operations"
 	"github.com/netskopeoss/terraform-provider-netskope/internal/sdk/models/shared"
@@ -120,33 +122,52 @@ func (r *NPARulesOrderResource) Read(ctx context.Context, req resource.ReadReque
 // readLiveOrder queries the rules list API and returns the managed rule IDs
 // in their current list order. Rules deleted out-of-band are removed.
 func (r *NPARulesOrderResource) readLiveOrder(ctx context.Context, managedIDs []types.String) ([]types.String, error) {
+	live, _, err := r.readLiveRules(ctx, managedIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	var liveOrder []types.String
+	for _, id := range live {
+		liveOrder = append(liveOrder, types.StringValue(id))
+	}
+	return liveOrder, nil
+}
+
+// readLiveRules returns the managed rule IDs in their current list order,
+// plus the policy group name of each managed rule.
+func (r *NPARulesOrderResource) readLiveRules(ctx context.Context, managedIDs []types.String) ([]string, map[string]string, error) {
 	res, err := r.client.ListNPARules(ctx, operations.ListNPARulesRequest{})
 	if err != nil {
-		return nil, fmt.Errorf("GET rules failed: %w", err)
+		return nil, nil, fmt.Errorf("GET rules failed: %w", err)
 	}
 
 	if res.StatusCode != 200 {
-		return nil, fmt.Errorf("GET rules returned %d", res.StatusCode)
+		return nil, nil, fmt.Errorf("GET rules returned %d", res.StatusCode)
 	}
 
 	if res.NpaPolicyResponse == nil {
-		return nil, fmt.Errorf("GET rules returned empty response")
+		return nil, nil, fmt.Errorf("GET rules returned empty response")
 	}
 
 	apiOrder := make([]string, 0, len(res.NpaPolicyResponse.Data))
+	groups := make(map[string]string, len(res.NpaPolicyResponse.Data))
 	for _, rule := range res.NpaPolicyResponse.Data {
 		if rule.ID != nil {
 			apiOrder = append(apiOrder, *rule.ID)
+			if rule.GroupName != nil {
+				groups[*rule.ID] = *rule.GroupName
+			}
 		}
 	}
 
 	// Extract managed rules in their current API order
-	var liveOrder []types.String
-	for _, id := range filterManaged(apiOrder, stringValues(managedIDs)) {
-		liveOrder = append(liveOrder, types.StringValue(id))
+	live := filterManaged(apiOrder, stringValues(managedIDs))
+	managedGroups := make(map[string]string, len(live))
+	for _, id := range live {
+		managedGroups[id] = groups[id]
 	}
-
-	return liveOrder, nil
+	return live, managedGroups, nil
 }
 
 // filterManaged returns the IDs from apiOrder that are in managed, keeping
@@ -190,9 +211,13 @@ func (r *NPARulesOrderResource) Delete(_ context.Context, _ resource.DeleteReque
 // applyOrder brings the managed rules into the requested relative order while
 // sending as few PATCHes as possible.
 //
-// It reads the live order first and only moves the rules that are out of place
-// (see computeTopMoves). When the live order already matches, nothing is sent
-// and no sleeps are taken. After PATCHing, the live order is read again; that
+// It reads the live order first. When it already matches, nothing is sent and
+// no sleeps are taken. Otherwise, when all managed rules are in one policy
+// group, only the rules outside the longest already-ordered subsequence are
+// moved, each placed next to a rule that is not moving (see
+// computeAnchoredMoves). Rules spread over several groups, or an anchored
+// PATCH that fails, fall back to moving the out-of-place prefix to the top
+// (see computeTopMoves). After PATCHing, the live order is read again; that
 // read doubles as the verification, and anything still out of place is moved
 // on the next attempt.
 // See: https://github.com/netskopeoss/terraform-provider-netskope/issues/125
@@ -206,7 +231,7 @@ func (r *NPARulesOrderResource) applyOrder(ctx context.Context, ruleIDs []types.
 		desired[i] = id.ValueString()
 	}
 
-	live, err := r.readLiveOrder(ctx, ruleIDs)
+	live, groups, err := r.readLiveRules(ctx, ruleIDs)
 	if err != nil {
 		return err
 	}
@@ -214,33 +239,184 @@ func (r *NPARulesOrderResource) applyOrder(ctx context.Context, ruleIDs []types.
 	// consistency. Give them a moment to settle before deciding what to move.
 	if len(live) != len(desired) {
 		time.Sleep(3 * time.Second)
-		if live, err = r.readLiveOrder(ctx, ruleIDs); err != nil {
+		if live, groups, err = r.readLiveRules(ctx, ruleIDs); err != nil {
 			return err
 		}
 	}
 
 	const maxAttempts = 3
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		moves := computeTopMoves(stringValues(live), desired)
-		if len(moves) == 0 {
+		if len(computeTopMoves(live, desired)) == 0 {
 			return nil
 		}
 
-		if err := r.patchOrder(ctx, moves); err != nil {
-			return err
+		anchored := false
+		if singleGroup(groups) {
+			if moves, ok := computeAnchoredMoves(live, desired); ok {
+				anchored = true
+				if err := r.patchAnchoredOrder(ctx, moves); err != nil {
+					tflog.Warn(ctx, "Anchored rule reorder failed, falling back to moving rules to the top", map[string]interface{}{
+						"error": err.Error(),
+					})
+					time.Sleep(2 * time.Second)
+					if live, groups, err = r.readLiveRules(ctx, ruleIDs); err != nil {
+						return err
+					}
+					anchored = false
+				}
+			}
+		}
+		if !anchored {
+			if err := r.patchOrder(ctx, computeTopMoves(live, desired)); err != nil {
+				return err
+			}
 		}
 
 		// Let the new positions commit, then re-read to verify.
 		time.Sleep(2 * time.Second)
-		if live, err = r.readLiveOrder(ctx, ruleIDs); err != nil {
+		if live, groups, err = r.readLiveRules(ctx, ruleIDs); err != nil {
 			return err
 		}
 	}
 
-	if len(computeTopMoves(stringValues(live), desired)) == 0 {
+	if len(computeTopMoves(live, desired)) == 0 {
 		return nil
 	}
 	return fmt.Errorf("rule ordering did not converge after %d attempts", maxAttempts)
+}
+
+// singleGroup reports whether every managed rule is in the same policy group.
+// Anchored moves are only used then, so a rule is never placed next to a rule
+// in another group.
+func singleGroup(groups map[string]string) bool {
+	first, seen := "", false
+	for _, g := range groups {
+		if !seen {
+			first, seen = g, true
+			continue
+		}
+		if g != first {
+			return false
+		}
+	}
+	return true
+}
+
+// anchoredMove places rule ID directly before or after the rule Anchor.
+type anchoredMove struct {
+	ID     string
+	Order  shared.Order
+	Anchor string
+}
+
+// computeAnchoredMoves returns the moves, in the order they must be sent, that
+// bring the managed rules into desired order while moving as few rules as
+// possible. live is the current relative order of the same rules.
+//
+// The rules in the longest subsequence of desired that is already in live
+// order stay where they are; no strategy can move fewer rules. Every other
+// rule is placed "before" the next unmoved rule in desired, or "after" the
+// last unmoved rule when none follows. Anchors are always unmoved rules, so a
+// move never references a rule whose position is still changing.
+//
+// ok is false when live and desired do not describe the same set of rules (a
+// rule is not listed yet, or desired has duplicates); the caller then falls
+// back to computeTopMoves.
+func computeAnchoredMoves(live, desired []string) (moves []anchoredMove, ok bool) {
+	if len(live) != len(desired) {
+		return nil, false
+	}
+	pos := make(map[string]int, len(live))
+	for i, id := range live {
+		pos[id] = i
+	}
+	if len(pos) != len(desired) {
+		return nil, false
+	}
+	seq := make([]int, len(desired))
+	for i, id := range desired {
+		p, found := pos[id]
+		if !found {
+			return nil, false
+		}
+		seq[i] = p
+	}
+
+	keep := longestIncreasing(seq)
+
+	var tail []string
+	for i, id := range desired {
+		if keep[i] {
+			continue
+		}
+		next := -1
+		for j := i + 1; j < len(desired); j++ {
+			if keep[j] {
+				next = j
+				break
+			}
+		}
+		if next >= 0 {
+			moves = append(moves, anchoredMove{ID: id, Order: shared.OrderBefore, Anchor: desired[next]})
+		} else {
+			tail = append(tail, id)
+		}
+	}
+
+	// Rules after the last unmoved rule: each "after" that rule pushes the
+	// previous ones down, so send them in reverse.
+	if len(tail) > 0 {
+		last := ""
+		for i := len(desired) - 1; i >= 0; i-- {
+			if keep[i] {
+				last = desired[i]
+				break
+			}
+		}
+		for i := len(tail) - 1; i >= 0; i-- {
+			moves = append(moves, anchoredMove{ID: tail[i], Order: shared.OrderAfter, Anchor: last})
+		}
+	}
+	return moves, true
+}
+
+// longestIncreasing marks the elements of one longest strictly increasing
+// subsequence of seq. seq holds distinct values.
+func longestIncreasing(seq []int) []bool {
+	// tails[k] is the index in seq of the smallest tail of an increasing
+	// subsequence of length k+1; prev links each element to its predecessor.
+	tails := make([]int, 0, len(seq))
+	prev := make([]int, len(seq))
+	for i, v := range seq {
+		lo, hi := 0, len(tails)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if seq[tails[mid]] < v {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo > 0 {
+			prev[i] = tails[lo-1]
+		} else {
+			prev[i] = -1
+		}
+		if lo == len(tails) {
+			tails = append(tails, i)
+		} else {
+			tails[lo] = i
+		}
+	}
+
+	keep := make([]bool, len(seq))
+	if len(tails) == 0 {
+		return keep
+	}
+	for i := tails[len(tails)-1]; i >= 0; i = prev[i] {
+		keep[i] = true
+	}
+	return keep
 }
 
 // computeTopMoves returns the rule IDs that must be moved to the top, in the
@@ -319,6 +495,38 @@ func (r *NPARulesOrderResource) patchOrder(ctx context.Context, ids []string) er
 		}
 		if res.StatusCode != 200 {
 			return fmt.Errorf("PATCH rule %s returned %d", id, res.StatusCode)
+		}
+
+		// Wait for the position to commit before moving the next rule
+		time.Sleep(500 * time.Millisecond)
+	}
+
+	return nil
+}
+
+// patchAnchoredOrder sends the moves from computeAnchoredMoves in order.
+func (r *NPARulesOrderResource) patchAnchoredOrder(ctx context.Context, moves []anchoredMove) error {
+	for _, m := range moves {
+		anchorID, err := strconv.ParseInt(m.Anchor, 10, 64)
+		if err != nil {
+			return fmt.Errorf("anchor rule ID %q is not numeric: %w", m.Anchor, err)
+		}
+		order := m.Order
+
+		res, err := r.client.UpdateNPARules(ctx, operations.UpdateNPARulesRequest{
+			ID: m.ID,
+			NpaPolicyRequest: shared.NpaPolicyRequest{
+				RuleOrder: &shared.RuleOrder{
+					Order:  &order,
+					RuleID: &anchorID,
+				},
+			},
+		})
+		if err != nil {
+			return fmt.Errorf("PATCH failed for rule %s (%s %s): %w", m.ID, order, m.Anchor, err)
+		}
+		if res.StatusCode != 200 {
+			return fmt.Errorf("PATCH rule %s (%s %s) returned %d", m.ID, order, m.Anchor, res.StatusCode)
 		}
 
 		// Wait for the position to commit before moving the next rule
