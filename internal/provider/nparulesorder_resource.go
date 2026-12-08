@@ -122,7 +122,7 @@ func (r *NPARulesOrderResource) Read(ctx context.Context, req resource.ReadReque
 // readLiveOrder queries the rules list API and returns the managed rule IDs
 // in their current list order. Rules deleted out-of-band are removed.
 func (r *NPARulesOrderResource) readLiveOrder(ctx context.Context, managedIDs []types.String) ([]types.String, error) {
-	live, _, err := r.readLiveRules(ctx, managedIDs)
+	live, err := r.readLiveIDs(ctx, managedIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -134,40 +134,30 @@ func (r *NPARulesOrderResource) readLiveOrder(ctx context.Context, managedIDs []
 	return liveOrder, nil
 }
 
-// readLiveRules returns the managed rule IDs in their current list order,
-// plus the policy group name of each managed rule.
-func (r *NPARulesOrderResource) readLiveRules(ctx context.Context, managedIDs []types.String) ([]string, map[string]string, error) {
+// readLiveIDs returns the managed rule IDs in their current list order.
+func (r *NPARulesOrderResource) readLiveIDs(ctx context.Context, managedIDs []types.String) ([]string, error) {
 	res, err := r.client.ListNPARules(ctx, operations.ListNPARulesRequest{})
 	if err != nil {
-		return nil, nil, fmt.Errorf("GET rules failed: %w", err)
+		return nil, fmt.Errorf("GET rules failed: %w", err)
 	}
 
 	if res.StatusCode != 200 {
-		return nil, nil, fmt.Errorf("GET rules returned %d", res.StatusCode)
+		return nil, fmt.Errorf("GET rules returned %d", res.StatusCode)
 	}
 
 	if res.NpaPolicyResponse == nil {
-		return nil, nil, fmt.Errorf("GET rules returned empty response")
+		return nil, fmt.Errorf("GET rules returned empty response")
 	}
 
 	apiOrder := make([]string, 0, len(res.NpaPolicyResponse.Data))
-	groups := make(map[string]string, len(res.NpaPolicyResponse.Data))
 	for _, rule := range res.NpaPolicyResponse.Data {
 		if rule.ID != nil {
 			apiOrder = append(apiOrder, *rule.ID)
-			if rule.GroupName != nil {
-				groups[*rule.ID] = *rule.GroupName
-			}
 		}
 	}
 
 	// Extract managed rules in their current API order
-	live := filterManaged(apiOrder, stringValues(managedIDs))
-	managedGroups := make(map[string]string, len(live))
-	for _, id := range live {
-		managedGroups[id] = groups[id]
-	}
-	return live, managedGroups, nil
+	return filterManaged(apiOrder, stringValues(managedIDs)), nil
 }
 
 // filterManaged returns the IDs from apiOrder that are in managed, keeping
@@ -212,14 +202,22 @@ func (r *NPARulesOrderResource) Delete(_ context.Context, _ resource.DeleteReque
 // sending as few PATCHes as possible.
 //
 // It reads the live order first. When it already matches, nothing is sent and
-// no sleeps are taken. Otherwise, when all managed rules are in one policy
-// group, only the rules outside the longest already-ordered subsequence are
-// moved, each placed next to a rule that is not moving (see
-// computeAnchoredMoves). Rules spread over several groups, or an anchored
-// PATCH that fails, fall back to moving the out-of-place prefix to the top
-// (see computeTopMoves). After PATCHing, the live order is read again; that
-// read doubles as the verification, and anything still out of place is moved
-// on the next attempt.
+// no sleeps are taken. Otherwise only the rules outside the longest
+// already-ordered subsequence are moved, each placed next to a rule that is
+// not moving (see computeAnchoredMoves).
+//
+// Anchored PATCHes never send group_id. The API then treats the move as one
+// in the Default policy group: it is accepted for rules in that group and
+// rejected ("Cannot order by a policy from different group") for rules in a
+// custom group. group_id is deliberately not sent: a wrong group_id is
+// accepted and silently moves the rule into that group, and the API never
+// returns a rule's group, so the provider cannot choose it safely. When an
+// anchored PATCH is rejected, this and later attempts fall back to moving the
+// out-of-place prefix to the top (see computeTopMoves), which keeps every rule
+// in its own group.
+//
+// After PATCHing, the live order is read again; that read doubles as the
+// verification, and anything still out of place is moved on the next attempt.
 // See: https://github.com/netskopeoss/terraform-provider-netskope/issues/125
 func (r *NPARulesOrderResource) applyOrder(ctx context.Context, ruleIDs []types.String) error {
 	if len(ruleIDs) == 0 {
@@ -231,7 +229,7 @@ func (r *NPARulesOrderResource) applyOrder(ctx context.Context, ruleIDs []types.
 		desired[i] = id.ValueString()
 	}
 
-	live, groups, err := r.readLiveRules(ctx, ruleIDs)
+	live, err := r.readLiveIDs(ctx, ruleIDs)
 	if err != nil {
 		return err
 	}
@@ -239,34 +237,36 @@ func (r *NPARulesOrderResource) applyOrder(ctx context.Context, ruleIDs []types.
 	// consistency. Give them a moment to settle before deciding what to move.
 	if len(live) != len(desired) {
 		time.Sleep(3 * time.Second)
-		if live, groups, err = r.readLiveRules(ctx, ruleIDs); err != nil {
+		if live, err = r.readLiveIDs(ctx, ruleIDs); err != nil {
 			return err
 		}
 	}
 
 	const maxAttempts = 3
+	anchoredRejected := false
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if len(computeTopMoves(live, desired)) == 0 {
 			return nil
 		}
 
-		anchored := false
-		if singleGroup(groups) {
+		moved := false
+		if !anchoredRejected {
 			if moves, ok := computeAnchoredMoves(live, desired); ok {
-				anchored = true
 				if err := r.patchAnchoredOrder(ctx, moves); err != nil {
 					tflog.Warn(ctx, "Anchored rule reorder failed, falling back to moving rules to the top", map[string]interface{}{
 						"error": err.Error(),
 					})
+					anchoredRejected = true
 					time.Sleep(2 * time.Second)
-					if live, groups, err = r.readLiveRules(ctx, ruleIDs); err != nil {
+					if live, err = r.readLiveIDs(ctx, ruleIDs); err != nil {
 						return err
 					}
-					anchored = false
+				} else {
+					moved = true
 				}
 			}
 		}
-		if !anchored {
+		if !moved {
 			if err := r.patchOrder(ctx, computeTopMoves(live, desired)); err != nil {
 				return err
 			}
@@ -274,7 +274,7 @@ func (r *NPARulesOrderResource) applyOrder(ctx context.Context, ruleIDs []types.
 
 		// Let the new positions commit, then re-read to verify.
 		time.Sleep(2 * time.Second)
-		if live, groups, err = r.readLiveRules(ctx, ruleIDs); err != nil {
+		if live, err = r.readLiveIDs(ctx, ruleIDs); err != nil {
 			return err
 		}
 	}
@@ -283,23 +283,6 @@ func (r *NPARulesOrderResource) applyOrder(ctx context.Context, ruleIDs []types.
 		return nil
 	}
 	return fmt.Errorf("rule ordering did not converge after %d attempts", maxAttempts)
-}
-
-// singleGroup reports whether every managed rule is in the same policy group.
-// Anchored moves are only used then, so a rule is never placed next to a rule
-// in another group.
-func singleGroup(groups map[string]string) bool {
-	first, seen := "", false
-	for _, g := range groups {
-		if !seen {
-			first, seen = g, true
-			continue
-		}
-		if g != first {
-			return false
-		}
-	}
-	return true
 }
 
 // anchoredMove places rule ID directly before or after the rule Anchor.
@@ -474,7 +457,8 @@ func stringValues(vals []types.String) []string {
 // patchOrder moves the given rules to the top in reverse order.
 // Processing [A, B, C] in reverse: C→top, B→top (pushes C down), A→top
 // (pushes B and C down). Result: A, B, C from top.
-// This avoids "after" references which have eventual consistency issues.
+// A "top" move needs no group_id and keeps the rule in its own policy group,
+// so this works for rules in any group.
 func (r *NPARulesOrderResource) patchOrder(ctx context.Context, ids []string) error {
 	order := shared.OrderTop
 

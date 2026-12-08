@@ -281,25 +281,6 @@ func TestComputeAnchoredMoves_NewRulesInsertedMidList(t *testing.T) {
 	}
 }
 
-func TestSingleGroup(t *testing.T) {
-	tests := []struct {
-		name   string
-		groups map[string]string
-		want   bool
-	}{
-		{"empty", nil, true},
-		{"one group", map[string]string{"a": "g1", "b": "g1"}, true},
-		{"two groups", map[string]string{"a": "g1", "b": "g2"}, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := singleGroup(tt.groups); got != tt.want {
-				t.Fatalf("singleGroup(%v) = %v, want %v", tt.groups, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestFilterManaged(t *testing.T) {
 	tests := []struct {
 		name     string
