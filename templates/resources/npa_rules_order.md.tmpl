@@ -15,4 +15,11 @@ Takes a list of rule IDs and reorders them so that the first ID in the list appe
 
 Rules should be created separately with [`netskope_npa_rules`](npa_rules) using `rule_order = { order = "bottom" }` (safe default), then pass their IDs to this resource to set the list position.
 
+## How rules are moved
+
+On each apply the provider reads the live order first and only moves rules that are out of place:
+
+- **Rules in the Default policy group:** each out-of-place rule is placed directly before or after a rule that is already in the right position. Inserting new rules anywhere in `rule_ids` moves only the new rules.
+- **Rules in a custom policy group:** the API rejects those placements unless the request names the rule's group, which the API does not expose. The provider falls back to moving out-of-place rules to the top. The final order is the same, but more rules are moved, and the live list can look reordered while the apply runs. Rules always stay in their own policy group.
+
 {{ .SchemaMarkdown | trimspace }}
